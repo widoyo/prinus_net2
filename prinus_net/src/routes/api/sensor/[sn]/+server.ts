@@ -5,6 +5,7 @@ import { client } from '#lib/server/db';
 import { formatIsoWithTz } from '#lib/server/date';
 
 const SN_PATTERN = /^[0-9]{4}-[0-9]+$/;
+const DATE_PARAM_PATTERN = /^(\d{4})[-/](\d{2})[-/](\d{2})$/;
 
 interface SensorEntry {
 	device?: string;
@@ -48,6 +49,35 @@ function normalizeContent(rawContent: unknown): SensorEntry[] {
 	return [];
 }
 
+function parseDateParam(searchParams: URLSearchParams): string | null | 'INVALID' {
+	const raw = (
+		searchParams.get('s') ??
+		searchParams.get('t') ??
+		searchParams.get('d') ??
+		''
+	).trim();
+
+	if (raw === '') {
+		return null;
+	}
+
+	const match = DATE_PARAM_PATTERN.exec(raw);
+	if (!match) {
+		return 'INVALID';
+	}
+
+	const [, year, month, day] = match;
+	const isoDate = `${year}-${month}-${day}`;
+
+	// Validasi kalender (menolak tanggal tidak valid seperti 2026-02-30)
+	const check = new Date(`${isoDate}T00:00:00Z`);
+	if (Number.isNaN(check.getTime()) || check.toISOString().slice(0, 10) !== isoDate) {
+		return 'INVALID';
+	}
+
+	return isoDate;
+}
+
 export const GET: RequestHandler = async (event) => {
 	const user = await authenticate(event);
 	if (!user) {
@@ -58,6 +88,11 @@ export const GET: RequestHandler = async (event) => {
 
 	if (!SN_PATTERN.test(sn)) {
 		throw error(404, 'Not Found');
+	}
+
+	const targetDate = parseDateParam(event.url.searchParams);
+	if (targetDate === 'INVALID') {
+		throw error(400, 'Format tanggal tidak valid. Gunakan YYYY-MM-DD atau YYYY/MM/DD');
 	}
 
 	// Validasi SN milik tenant user sekaligus ambil `tenant.tz`
@@ -77,10 +112,9 @@ export const GET: RequestHandler = async (event) => {
 
 	try {
 		const tz = loggerCheck.tenant_tz || user.tz || 'Asia/Jakarta';
-		const samplingParam = event.url.searchParams.get('s') ?? '';
 
 		const rows =
-			samplingParam === ''
+			targetDate === null
 				? await client`
 					SELECT content
 					FROM daily
@@ -92,7 +126,7 @@ export const GET: RequestHandler = async (event) => {
 					SELECT content
 					FROM daily
 					WHERE sn = ${sn}
-					  AND sampling::date = ${samplingParam}::date
+					  AND (sampling AT TIME ZONE ${tz})::date = ${targetDate}::date
 					LIMIT 1
 				`;
 
@@ -102,7 +136,7 @@ export const GET: RequestHandler = async (event) => {
 
 		const entries = normalizeContent(rows[0].content);
 
-		// Urutkan kronologis dari terlama ke terbaru agar elemen terakhir benar-benar data terbaru
+		// Urutkan kronologis dari terlama ke terbaru
 		entries.sort((a, b) => Number(a.sampling ?? 0) - Number(b.sampling ?? 0));
 
 		const rst = entries.map((item) => ({
@@ -112,7 +146,6 @@ export const GET: RequestHandler = async (event) => {
 			time_set_at: formatIsoWithTz(item.time_set_at, tz)
 		}));
 
-		// Tanpa rst.push({ sampling }) agar tidak ada elemen { sampling: "" } di akhir array
 		return Response.json(rst);
 	} catch (err) {
 		console.error(`Error GET /api/sensor/${sn}:`, err);

@@ -37,6 +37,7 @@
 		"vite": "^8.3.8"
 	},
 	"dependencies": {
-		"bcryptjs": "^3.0.3"
+		"bcryptjs": "^3.0.3",
+		"dotenv": "^18.0.10"
 	}
 }
