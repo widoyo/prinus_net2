@@ -193,50 +193,22 @@ async function processBatch(): Promise<number> {
       if (contents.length === 0) continue;
 
       await tx`
-        INSERT INTO daily (
-          sn,
-          pos_id,
-          sampling,
-          content
-        )
-        VALUES (
-          ${group.sn},
-          ${group.pos_id},
-          (
-            ${group.local_day}::date::timestamp
-            AT TIME ZONE ${group.tz}
-          ),
-          ${tx.json(contents as postgres.JSONValue)}
-        )
-        ON CONFLICT (sn, sampling)
-        DO UPDATE SET
-          pos_id = EXCLUDED.pos_id,
+        INSERT INTO public.daily (pos_id, sn, sampling, content)
+        VALUES ($1, $2, $3, $4::jsonb)
+        ON CONFLICT (sn, sampling) DO UPDATE
+        SET
+          pos_id = COALESCE(EXCLUDED.pos_id, daily.pos_id),
           content = (
-            SELECT COALESCE(
-              jsonb_agg(dedup.value ORDER BY dedup.ts ASC),
-              '[]'::jsonb
-            )
+            SELECT COALESCE(jsonb_agg(elem ORDER BY (elem->>'sampling')::timestamptz ASC), '[]'::jsonb)
             FROM (
-              SELECT DISTINCT ON ((merged.value->>'sampling')::numeric)
-                merged.value,
-                (merged.value->>'sampling')::numeric AS ts
-              FROM (
-                SELECT item.value, 1 AS priority
-                FROM jsonb_array_elements(pg_temp.safe_jsonb_array(EXCLUDED.content)) AS item(value)
-                WHERE jsonb_typeof(item.value) = 'object'
-                  AND item.value->>'sampling' ~ '^[0-9]+(\\.[0-9]+)?$'
-
-                UNION ALL
-
-                SELECT item.value, 2 AS priority
-                FROM jsonb_array_elements(pg_temp.safe_jsonb_array(daily.content)) AS item(value)
-                WHERE jsonb_typeof(item.value) = 'object'
-                  AND item.value->>'sampling' ~ '^[0-9]+(\\.[0-9]+)?$'
-              ) AS merged
-              ORDER BY (merged.value->>'sampling')::numeric ASC, merged.priority ASC
-            ) AS dedup
-          )
-      `;
+              SELECT DISTINCT ON (elem->>'sampling') elem
+              FROM jsonb_array_elements(
+                pg_temp.safe_jsonb_array(daily.content) || pg_temp.safe_jsonb_array(EXCLUDED.content)
+              ) AS elem
+              ORDER BY elem->>'sampling', elem
+            ) dedup
+          );
+        `;
     }
 
     const ids = rows.map((row) => row.id);
