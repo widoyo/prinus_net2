@@ -2,226 +2,102 @@ import "dotenv/config";
 import postgres from "postgres";
 
 const DATABASE_URL = process.env.DATABASE_URL;
-
 if (!DATABASE_URL) {
   throw new Error("DATABASE_URL belum diset");
 }
 
 const sql = postgres(DATABASE_URL, {
   max: 1,
-  idle_timeout: 20,
-  connect_timeout: 10,
   prepare: false,
 });
 
-const BATCH_SIZE = 1000;
+const BATCH_SIZE = 500;
 
-type RawRow = {
-  id: string;
-  sn: string;
-  content: unknown;
-  tenant_id: string;
-  pos_id: string | null;
-  tz: string;
-  local_day: string;
-};
-
-type DailyGroup = {
-  sn: string;
-  pos_id: number | null;
-  tz: string;
-  local_day: string;
-  bySampling: Map<number, Record<string, unknown>>;
-};
-
-/**
- * Memastikan payload dari raw.content selalu diekstrak menjadi
- * array datar berisi objek sensor tunggal { sampling, ... }
- */
-function extractSensorObjects(rawContent: unknown): Record<string, unknown>[] {
-  let parsed = rawContent;
-
-  while (typeof parsed === "string") {
-    try {
-      parsed = JSON.parse(parsed);
-    } catch {
-      return [];
-    }
-  }
-
-  if (Array.isArray(parsed)) {
-    const out: Record<string, unknown>[] = [];
-    for (const item of parsed) {
-      out.push(...extractSensorObjects(item));
-    }
-    return out;
-  }
-
-  if (parsed !== null && typeof parsed === "object") {
-    const obj = parsed as Record<string, unknown>;
-    if ("sampling" in obj || "device" in obj) {
-      return [obj];
-    }
-  }
-
-  return [];
-}
-
-/**
- * Normalisasi nilai sampling menjadi angka valid untuk kunci deduplikasi
- */
-function parseSampling(obj: Record<string, unknown>): number | null {
-  const rawVal = obj.sampling;
-  if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
-    return rawVal;
-  }
-  if (typeof rawVal === "string" && /^[0-9]+(\.[0-9]+)?$/.test(rawVal.trim())) {
-    const num = Number(rawVal.trim());
-    return Number.isFinite(num) ? num : null;
-  }
-  return null;
-}
-
-/**
- * Helper SQL sementara (pg_temp) untuk mengonversi jsonb apa pun
- * (termasuk string JSON ter-encode ganda atau skalar) menjadi jsonb array aman
- */
-async function ensureTempHelper() {
-  await sql`
-    CREATE OR REPLACE FUNCTION pg_temp.safe_jsonb_array(val jsonb)
-    RETURNS jsonb
-    LANGUAGE plpgsql
-    IMMUTABLE
-    AS $$
-    DECLARE
-      v jsonb := val;
-      depth int := 0;
-    BEGIN
-      WHILE v IS NOT NULL AND jsonb_typeof(v) = 'string' AND depth < 5 LOOP
-        BEGIN
-          v := (v #>> '{}')::jsonb;
-        EXCEPTION WHEN OTHERS THEN
-          RETURN '[]'::jsonb;
-        END;
-        depth := depth + 1;
-      END LOOP;
-
-      IF v IS NULL THEN
-        RETURN '[]'::jsonb;
-      ELSIF jsonb_typeof(v) = 'array' THEN
-        RETURN v;
-      ELSIF jsonb_typeof(v) = 'object' THEN
-        RETURN jsonb_build_array(v);
-      ELSE
-        RETURN '[]'::jsonb;
-      END IF;
-    END;
-    $$;
-  `;
+/** Ambil tanggal lokal YYYY-MM-DD dari epoch detik sesuai timezone tenant */
+function getLocalDate(epochSec: number, tz: string): string {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz || "Asia/Jakarta",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return formatter.format(new Date(epochSec * 1000)); // format: YYYY-MM-DD
 }
 
 async function processBatch(): Promise<number> {
   return await sql.begin(async (tx) => {
-    const rows = await tx<RawRow[]>`
-      SELECT
-        r.id,
-        r.sn,
-        r.content,
-        l.tenant_id,
-        l.pos_id,
-        t.tz,
-        (
-          to_timestamp(
-            (
-              CASE
-                WHEN jsonb_typeof(r.content) = 'string' THEN (r.content #>> '{}')::jsonb
-                ELSE r.content
-              END ->> 'sampling'
-            )::double precision
-          ) AT TIME ZONE t.tz
-        )::date::text AS local_day
+    const rows = await tx`
+      SELECT r.id, r.sn, r.content
       FROM raw r
-      JOIN logger l ON l.sn = r.sn
-      JOIN tenant t ON t.id = l.tenant_id
       WHERE r.to_daily_at IS NULL
-        AND (
-          CASE
-            WHEN jsonb_typeof(r.content) = 'string' THEN (r.content #>> '{}')::jsonb
-            ELSE r.content
-          END ->> 'sampling'
-        ) ~ '^[0-9]+(\\.[0-9]+)?$'
-      ORDER BY r.id
+      ORDER BY r.id ASC
       LIMIT ${BATCH_SIZE}
       FOR UPDATE OF r SKIP LOCKED
     `;
 
-    if (rows.length === 0) {
-      return 0;
-    }
-
-    const groups = new Map<string, DailyGroup>();
+    if (rows.length === 0) return 0;
 
     for (const row of rows) {
-      const items = extractSensorObjects(row.content);
-      if (items.length === 0) continue;
-
-      const key = `${row.sn}|${row.local_day}|${row.tz}`;
-      let group = groups.get(key);
-
-      if (!group) {
-        group = {
-          sn: row.sn,
-          pos_id: row.pos_id === null ? null : Number(row.pos_id),
-          tz: row.tz,
-          local_day: row.local_day,
-          bySampling: new Map<number, Record<string, unknown>>(),
-        };
-        groups.set(key, group);
+      let msg: Record<string, unknown>;
+      try {
+        msg = typeof row.content === "string" ? JSON.parse(row.content) : row.content;
+      } catch {
+        continue; // lewati jika JSON rusak
       }
 
-      for (const item of items) {
-        const ts = parseSampling(item);
-        if (ts === null) continue;
-        group.bySampling.set(ts, item);
-      }
-    }
+      if (!msg || typeof msg !== "object" || !msg.sampling) continue;
 
-    for (const group of groups.values()) {
-      const contents = Array.from(group.bySampling.entries())
-        .sort(([a], [b]) => a - b)
-        .map(([, obj]) => obj);
-
-      if (contents.length === 0) continue;
-
-      await tx`
-        INSERT INTO public.daily (pos_id, sn, sampling, content)
-        VALUES (
-          ${group.pos_id},
-          ${group.sn},
-          ${group.local_day}::date,
-          ${tx.json(contents)}
-        )
-        ON CONFLICT (sn, sampling) DO UPDATE
-        SET
-          pos_id = COALESCE(EXCLUDED.pos_id, daily.pos_id),
-          content = (
-            SELECT COALESCE(
-              jsonb_agg(elem ORDER BY (elem->>'sampling')::double precision ASC),
-              '[]'::jsonb
-            )
-            FROM (
-              SELECT DISTINCT ON (elem->>'sampling') elem
-              FROM jsonb_array_elements(
-                pg_temp.safe_jsonb_array(daily.content) || pg_temp.safe_jsonb_array(EXCLUDED.content)
-              ) AS elem
-              ORDER BY elem->>'sampling', elem
-            ) dedup
-          );
+      // 1. Cari logger & timezone tenant (seperti Logger.get(sn=sn))
+      const [logger] = await tx`
+        SELECT l.sn, l.pos_id, COALESCE(t.tz, 'Asia/Jakarta') AS tz
+        FROM logger l
+        JOIN tenant t ON t.id = l.tenant_id
+        WHERE l.sn = ${row.sn}
+        LIMIT 1
       `;
+
+      if (!logger) continue;
+
+      const samplingSec = Number(msg.sampling);
+      if (!Number.isFinite(samplingSec)) continue;
+
+      const localDay = getLocalDate(samplingSec, logger.tz);
+
+      // 2. Get or Create daily & append jika sampling belum ada
+      const [existing] = await tx`
+        SELECT id, content
+        FROM daily
+        WHERE sn = ${logger.sn} AND sampling = ${localDay}::date
+        LIMIT 1
+      `;
+
+      if (!existing) {
+        await tx`
+          INSERT INTO daily (pos_id, sn, sampling, content)
+          VALUES (${logger.pos_id}, ${logger.sn}, ${localDay}::date, ${tx.json([msg])})
+        `;
+      } else {
+        const content: Record<string, unknown>[] = Array.isArray(existing.content)
+          ? existing.content
+          : [];
+
+        const exists = content.some((c) => Number(c?.sampling) === samplingSec);
+        if (!exists) {
+          content.push(msg);
+          content.sort((a, b) => Number(a.sampling) - Number(b.sampling));
+
+          await tx`
+            UPDATE daily
+            SET content = ${tx.json(content)},
+                pos_id = COALESCE(${logger.pos_id}, pos_id)
+            WHERE id = ${existing.id}
+          `;
+        }
+      }
     }
 
-    const ids = rows.map((row) => row.id);
-
+    // 3. Tandai semua baris dalam batch sudah selesai diproses
+    const ids = rows.map((r) => r.id);
     await tx`
       UPDATE raw
       SET to_daily_at = NOW()
@@ -232,103 +108,16 @@ async function processBatch(): Promise<number> {
   });
 }
 
-async function resetForReprocess(localDate: string, sn?: string): Promise<number> {
-  const result = sn
-    ? await sql`
-        UPDATE raw r
-        SET to_daily_at = NULL
-        FROM logger l
-        JOIN tenant t ON t.id = l.tenant_id
-        WHERE r.sn = l.sn
-          AND r.sn = ${sn}
-          AND r.to_daily_at IS NOT NULL
-          AND (
-            to_timestamp(
-              (
-                CASE
-                  WHEN jsonb_typeof(r.content) = 'string' THEN (r.content #>> '{}')::jsonb
-                  ELSE r.content
-                END ->> 'sampling'
-              )::double precision
-            ) AT TIME ZONE t.tz
-          )::date = ${localDate}::date
-      `
-    : await sql`
-        UPDATE raw r
-        SET to_daily_at = NULL
-        FROM logger l
-        JOIN tenant t ON t.id = l.tenant_id
-        WHERE r.sn = l.sn
-          AND r.to_daily_at IS NOT NULL
-          AND (
-            to_timestamp(
-              (
-                CASE
-                  WHEN jsonb_typeof(r.content) = 'string' THEN (r.content #>> '{}')::jsonb
-                  ELSE r.content
-                END ->> 'sampling'
-              )::double precision
-            ) AT TIME ZONE t.tz
-          )::date = ${localDate}::date
-      `;
-
-  return result.count;
-}
-
 async function main() {
-  let totalProcessed = 0;
-
-  console.log("Mulai proses raw_to_daily...");
-
+  let total = 0;
   try {
-    await ensureTempHelper();
-
-    const args = process.argv.slice(2);
-    const reprocessIdx = args.indexOf("--reprocess");
-
-    if (reprocessIdx !== -1) {
-      const targetDate = args[reprocessIdx + 1];
-      const targetSn = args[reprocessIdx + 2];
-
-      if (!targetDate || !/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
-        throw new Error(
-          "Format --reprocess tidak valid. Contoh: --reprocess 2026-12-16 [sn]"
-        );
-      }
-
-      const resetCount = await resetForReprocess(targetDate, targetSn);
-      console.log(
-        `Mode reprocess (${targetDate}${targetSn ? `, sn=${targetSn}` : ""}): ${resetCount} record di-reset.`
-      );
-    }
-
     while (true) {
-      const processed = await processBatch();
-
-      if (processed === 0) {
-        break;
-      }
-
-      totalProcessed += processed;
-
-      console.log(`Batch: ${processed} record | Total: ${totalProcessed}`);
+      const n = await processBatch();
+      if (n === 0) break;
+      total += n;
+      console.log(`Batch: ${n} | Total: ${total}`);
     }
-
-    const unmatched = await sql`
-      SELECT COUNT(*) AS total
-      FROM raw r
-      LEFT JOIN logger l ON l.sn = r.sn
-      WHERE r.to_daily_at IS NULL
-        AND l.sn IS NULL
-    `;
-
-    console.log("--------------------------------");
-    console.log(`Total diproses : ${totalProcessed}`);
-    console.log(`SN tanpa logger: ${unmatched[0].total}`);
-    console.log("Proses selesai.");
-  } catch (error) {
-    console.error("Gagal memproses raw_to_daily:", error);
-    process.exitCode = 1;
+    console.log("Selesai.");
   } finally {
     await sql.end();
   }
