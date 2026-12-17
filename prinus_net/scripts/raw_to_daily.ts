@@ -11,6 +11,7 @@ const sql = postgres(DATABASE_URL, {
   max: 1,
   idle_timeout: 20,
   connect_timeout: 10,
+  prepare: false,
 });
 
 const BATCH_SIZE = 1000;
@@ -194,12 +195,20 @@ async function processBatch(): Promise<number> {
 
       await tx`
         INSERT INTO public.daily (pos_id, sn, sampling, content)
-        VALUES ($1, $2, $3, $4::jsonb)
+        VALUES (
+          ${group.pos_id},
+          ${group.sn},
+          ${group.local_day}::date,
+          ${tx.json(contents)}
+        )
         ON CONFLICT (sn, sampling) DO UPDATE
         SET
           pos_id = COALESCE(EXCLUDED.pos_id, daily.pos_id),
           content = (
-            SELECT COALESCE(jsonb_agg(elem ORDER BY (elem->>'sampling')::timestamptz ASC), '[]'::jsonb)
+            SELECT COALESCE(
+              jsonb_agg(elem ORDER BY (elem->>'sampling')::double precision ASC),
+              '[]'::jsonb
+            )
             FROM (
               SELECT DISTINCT ON (elem->>'sampling') elem
               FROM jsonb_array_elements(
@@ -208,7 +217,7 @@ async function processBatch(): Promise<number> {
               ORDER BY elem->>'sampling', elem
             ) dedup
           );
-        `;
+      `;
     }
 
     const ids = rows.map((row) => row.id);
